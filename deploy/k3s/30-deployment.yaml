@@ -38,14 +38,26 @@ spec:
               apk add --no-cache sqlite >/dev/null
               MC=/tools/mc
               $MC alias set minio http://minio.minio-dev.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
-              LATEST=$($MC ls minio/openboard-backups/ 2>/dev/null | awk '{print $NF}' | grep '^openboard-' | sort | tail -n 1 || true)
+              # RESTORE_OBJECT (optional env) pins a specific object; default is the newest.
+              LATEST="${RESTORE_OBJECT:-}"
+              [ -n "$LATEST" ] || LATEST=$($MC ls minio/openboard-backups/ 2>/dev/null | awk '{print $NF}' | grep '^openboard-' | sort | tail -n 1 || true)
               if [ -z "$LATEST" ]; then echo "no backup in openboard-backups, starting fresh"; exit 0; fi
               echo "restoring $LATEST"
-              $MC cp "minio/openboard-backups/$LATEST" /tmp/restore.db.gz
-              gunzip -c /tmp/restore.db.gz > /tmp/restore.db
-              CHECK=$(sqlite3 /tmp/restore.db "PRAGMA integrity_check")
+              mkdir -p /tmp/r
+              $MC cp "minio/openboard-backups/$LATEST" "/tmp/r/$LATEST"
+              case "$LATEST" in
+                *.tar.gz) tar -C /tmp/r -xzf "/tmp/r/$LATEST" ;;
+                *.db.gz)  gunzip -c "/tmp/r/$LATEST" > /tmp/r/openboard.db
+                          echo "WARNING: $LATEST is an old DB-only backup: tokens.json not restored, tokens must be reissued" ;;
+                *) echo "ERROR: unknown backup format $LATEST"; exit 1 ;;
+              esac
+              CHECK=$(sqlite3 /tmp/r/openboard.db "PRAGMA integrity_check")
               if [ "$CHECK" != "ok" ]; then echo "ERROR: integrity_check: $CHECK"; exit 1; fi
-              mv /tmp/restore.db /data/OpenBoard.sqlite
+              if [ -s /tmp/r/tokens.json ]; then
+                mv /tmp/r/tokens.json /data/tokens.json; chown 10001:10001 /data/tokens.json; chmod 600 /data/tokens.json
+                echo "restored tokens.json"
+              fi
+              mv /tmp/r/openboard.db /data/OpenBoard.sqlite
               chown 10001:10001 /data/OpenBoard.sqlite
               echo "restored $LATEST, integrity_check ok"
           env:
@@ -63,6 +75,7 @@ spec:
           image: debian:bookworm-slim
           command: ["/build/bin/openboard-server", "serve"]
           env:
+            - { name: PATH, value: "/build/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
             - { name: OPENBOARD_DATA, value: /data }
             - { name: OPENBOARD_BIND, value: "0.0.0.0:8787" }
           ports:

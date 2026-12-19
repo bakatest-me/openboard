@@ -54,5 +54,5 @@ Web client, sync of claim status, multi-user.
 ## Backup and restore (k3s deployment)
 `deploy/k3s/` ships an hourly CronJob that writes a verified online copy of `OpenBoard.sqlite` to MinIO bucket
 `openboard-backups` (24 newest kept), and a server init container that restores the newest copy onto an empty volume.
-`tokens.json` is not part of the backup: re-issue tokens after a restore onto a new volume. Details, manual run,
+Each backup is a tar.gz of the DB and `tokens.json`, so a restore keeps the existing tokens (old DB-only backups still restore but need tokens reissued). Details, manual run,
 manual restore and key rotation: [`deploy/k3s/README.md`](deploy/k3s/README.md#backup-and-restore).

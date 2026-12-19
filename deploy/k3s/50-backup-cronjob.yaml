@@ -1,4 +1,4 @@
-# Hourly online backup of the board to MinIO, same policy as the `postgres-backup` CronJob in `database`.
+# Hourly online backup of the board (DB + tokens.json in one openboard-*.tar.gz) to MinIO, same policy as the `postgres-backup` CronJob in `database`.
 # Needs Secret `minio` (keys MINIO_ROOT_USER, MINIO_ROOT_PASSWORD) in this namespace. Never commit it.
 apiVersion: batch/v1
 kind: CronJob
@@ -37,10 +37,10 @@ spec:
               args:
                 - |
                   set -eu -o pipefail
-                  apk add --no-cache sqlite >/dev/null
+                  apk add --no-cache sqlite jq >/dev/null
                   MC=/tools/mc
                   TIMESTAMP=$(date +%Y-%m-%d-%H-%M)
-                  BACKUP_FILE="openboard-${TIMESTAMP}.db.gz"
+                  BACKUP_FILE="openboard-${TIMESTAMP}.tar.gz"
 
                   # Consistent online copy (the DB is in WAL mode: never copy the file raw)
                   rm -f /work/openboard.db
@@ -53,7 +53,12 @@ spec:
                     if [ "$n" != "1" ]; then echo "ERROR: table $t missing"; exit 1; fi
                   done
 
-                  gzip -c /work/openboard.db > /work/${BACKUP_FILE}
+                  # tokens.json (hashed bearer tokens) goes in the same archive
+                  if [ ! -s /data/tokens.json ]; then echo "ERROR: /data/tokens.json missing or empty"; exit 1; fi
+                  cp /data/tokens.json /work/tokens.json
+                  jq -e . /work/tokens.json >/dev/null || { echo "ERROR: tokens.json is not valid JSON"; exit 1; }
+
+                  tar -C /work -czf /work/${BACKUP_FILE} openboard.db tokens.json
                   SIZE=$(stat -c%s /work/${BACKUP_FILE})
                   if [ "$SIZE" -lt 4096 ]; then echo "ERROR: backup only ${SIZE} bytes"; exit 1; fi
 

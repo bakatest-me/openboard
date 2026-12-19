@@ -55,17 +55,19 @@ project**. Put its name and secret into the `harbor-push` docker-registry Secret
 ## Backup and restore
 - **What:** CronJob `openboard-backup` (`50-backup-cronjob.yaml`), every hour at :00, same model as `postgres-backup`
   in `database`. It takes a consistent online copy with `sqlite3 ".backup"` (the DB is WAL; never copy the file raw),
-  checks `PRAGMA integrity_check = ok` and that `project`, `task`, `lane`, `entity_change` exist, gzips it (fails under
-  4096 bytes) and uploads `openboard-YYYY-MM-DD-HH-MM.db.gz` to bucket `openboard-backups` on MinIO
+  checks `PRAGMA integrity_check = ok` and that `project`, `task`, `lane`, `entity_change` exist, also takes `/data/tokens.json` (fails if missing or not valid JSON), packs both into a tar.gz (fails under
+  4096 bytes) and uploads `openboard-YYYY-MM-DD-HH-MM.tar.gz` to bucket `openboard-backups` on MinIO
   (`minio.minio-dev.svc:9000`). **Retention:** the 24 newest objects.
-- **Not backed up:** `/data/tokens.json`. After restoring onto a new volume, re-issue tokens (`token add`) and update `openboard-tokens`.
+- **Tokens:** `tokens.json` (SHA-256 hashes only) is in every archive, so restored servers accept the existing tokens. Older `openboard-*.db.gz` objects (DB only) still restore, with a log line that tokens must be reissued (`token add`, then update `openboard-tokens`).
 - **Credential:** Secret `minio` in `openboard` holds a copy of the MinIO root user/password (same as `database`).
   Never commit it. Create: `kubectl -n openboard create secret generic minio --from-literal=MINIO_ROOT_USER=... --from-literal=MINIO_ROOT_PASSWORD=...`
   (or `--from-file`). **Rotate:** after changing MinIO's root credential, recreate this Secret; the next run picks it up.
 - **Run now:** `kubectl -n openboard create job --from=cronjob/openboard-backup backup-manual-1` then `kubectl -n openboard logs job/backup-manual-1`.
 - **List:** run `mc ls --recursive` against `openboard-backups` from any pod with the MinIO image and the `minio` Secret.
 - **Automatic restore:** the server Deployment's `restore` init container does nothing if `/data/OpenBoard.sqlite` exists.
-  On an empty volume it downloads the newest `openboard-*.db.gz`, checks integrity and moves it into place; with an empty bucket it starts fresh.
+  On an empty volume it downloads the newest `openboard-*` object (`.tar.gz`, or an old `.db.gz`), checks integrity and moves the DB and `tokens.json` into place; set env `RESTORE_OBJECT=<object name>` on the `restore` init container to pin a specific one; with an empty bucket it starts fresh.
 - **Manual restore:** `kubectl -n openboard scale deploy/openboard-server --replicas=0`, delete the PVC `openboard-data` and re-apply `10-pvc.yaml`
   (or remove only `OpenBoard.sqlite*` from the volume), then `kubectl -n openboard scale deploy/openboard-server --replicas=1`.
-  To restore an older backup, delete the newer `openboard-*` objects from the bucket first.
+  To restore an older backup, set `RESTORE_OBJECT` as above.
+
+`token list` works through exec because `/build/bin` is on the server container's PATH: `kubectl -n openboard exec deploy/openboard-server -c server -- openboard-server token list`.
