@@ -42,3 +42,11 @@ Shield: token/exposure review, rate limit, backups of `/data`. Pixel: macOS "Syn
 
 ## Phase 3 - optional
 Web client, sync of claim status, multi-user.
+
+## Status (2026-12-19)
+- GitHub fork: github.com/bakatest-me/openboard, branch `server-mode`.
+- Built: `server/` (sync, tokens, `/v1/mcp`), `connectors/server/`, Dockerfile, README. Core diff: `changes_for`/`apply_changes` made `pub` only.
+- Verified on macOS: `server` cargo test 10/10; core 157/157; connector test passes; e2e 5/6. Demo (agent edits via MCP while devices offline, device sees it after sync) passes; real Claude Code connected over HTTP.
+- Known bug (e2e case 4): delete on device A vs later edit on B leaves A without the item forever (`apply` refuses edits for tasks a device deleted). Core limit, affects S3 sync too. Fix assigned: Phase 1.1, newer edit recreates the deleted task.
+- Not yet run: Docker build/run, a real VPS/Tailscale/Caddy deploy, the in-app connector scheduler, Windows launcher, concurrent agents.
+- Other limits: fresh server has no projects until a device syncs (no MCP create_project); claims don't sync; claim `agent` name is client-supplied.
