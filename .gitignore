@@ -18,3 +18,5 @@
 /site/clips/
 /mac/tools/rename.sh
 /server/target/
+__pycache__/
+*.pyc
