@@ -34,6 +34,28 @@ openboard-server token revoke macbook                # takes effect at once, no 
 openboard-server                                     # same as: openboard-server serve
 ```
 
+## Connect an agent
+
+Give each agent its own token: its name is what History and the sync feed show as the author of
+every change it makes (whatever the client calls itself). Agent tokens work on `/v1/mcp` only.
+
+```sh
+openboard-server token add nightly-agent --kind agent      # prints obs_… once
+
+# Claude Code
+claude mcp add --transport http openboard http://<host>:8787/v1/mcp \
+  --header "Authorization: Bearer obs_…"
+claude mcp list                                            # openboard: … ✔ Connected
+```
+
+Any MCP client that speaks streamable HTTP works the same way: point it at `/v1/mcp` with the
+bearer header. The server answers with plain JSON (no SSE stream; `GET /v1/mcp` is 405), hands out
+an `Mcp-Session-Id` on `initialize` but doesn't need it back, and accepts batches.
+
+The agent gets the same tools as `openboard mcp` on a device (list, create, update, move, claim,
+release, history…). It can't create projects: make them on a device and let it sync first. Claims
+stay on the server (they don't sync), which is fine because all agents claim through the server.
+
 ## On a VPS with Tailscale (recommended)
 
 Nothing is exposed to the internet: the server is reachable only from your own devices.
