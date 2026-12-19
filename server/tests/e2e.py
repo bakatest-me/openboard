@@ -302,6 +302,13 @@ def case3_conflict(env):
     return c
 
 
+def state_of(found, text):
+    """A delete from another device keeps the item as archived (core `apply`), so archived counts as deleted."""
+    if not found:
+        return "deleted"
+    return "deleted" if re.search(r'"archived":\s*true', text, re.I) or "'archived': True" in text else "present"
+
+
 def case4_delete_vs_edit(env):
     c = Check("Delete on A vs edit on B")
     # 4a: B edits AFTER A deleted: the edit should win and the item survive.
@@ -326,12 +333,14 @@ def case4_delete_vs_edit(env):
     states = {}
     for name, dev in (("A", a), ("B", b)):
         shown = run([OB, "show", item], env=dev.env, check=False)
-        states[name] = "present" if shown.returncode == 0 else "absent"
+        c.facts.append("4b {} show: rc={} {}".format(name, shown.returncode, shown.stdout[:400].replace("\n", " ")))
+        states[name] = state_of(shown.returncode == 0, shown.stdout)
     try:
-        agent.tool("get_task", id=item)
-        states["server"] = "present"
+        got = agent.tool("get_task", id=item)
+        c.facts.append("4b server get_task: {}".format(str(got)[:400]))
+        states["server"] = state_of(True, json.dumps(got))
     except RuntimeError:
-        states["server"] = "absent"
+        states["server"] = "deleted"
     c.facts.append("4b states after sync: {}".format(states))
     c.true("4b A, B and server converge", len(set(states.values())) == 1, str(states))
     return c

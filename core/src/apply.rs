@@ -212,6 +212,11 @@ pub(crate) fn apply_line(conn: &Connection, line: &Line, summary: &mut Summary) 
                 // Gone here too: nothing to do, but the line still travels on.
                 return Ok(Outcome::Applied);
             }
+            // Deleted here, then changed on another device after that: the change wins, so the item
+            // comes back from the copy History kept, and the change goes on top of it.
+            if newer && bring_back(conn, line, summary)? {
+                return apply_line(conn, line, summary);
+            }
             Err(CoreError::invalid(format!("This {} isn't on this device.", line.entity)))
         }
         _ if !newer => older(conn, line),
@@ -230,6 +235,25 @@ pub(crate) fn apply_line(conn: &Connection, line: &Line, summary: &mut Summary) 
         }
         other => Err(CoreError::invalid(format!("Unknown change '{other}'."))),
     }
+}
+
+/// Recreates an item deleted on this device from the whole row its History kept. Whether the change
+/// is newer than the delete is for the caller; this says whether there was a copy to bring back.
+fn bring_back(conn: &Connection, line: &Line, summary: &mut Summary) -> Result<bool, CoreError> {
+    let kept: Option<String> = conn
+        .query_row(
+            "SELECT old_raw FROM entity_change WHERE entity = ?1 AND entity_id = ?2 AND field = 'deleted'
+             AND old_raw != '' ORDER BY seq DESC LIMIT 1",
+            params![line.entity, line.entity_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(Ok(row @ Value::Object(_))) = kept.map(|text| serde_json::from_str::<Value>(&text)) else {
+        return Ok(false);
+    };
+    let again = Line { op: "create".into(), field: String::new(), old: Value::Null, new: row, ..line.clone() };
+    create(conn, &again, summary)?;
+    Ok(true)
 }
 
 /// Fields a `set` never changes: what an item is and where it was made.
@@ -1019,6 +1043,78 @@ mod tests {
         assert_eq!(archived[0].id, gone.id);
         assert!(history(&b, &gone.id).iter().any(|(field, _, _, reason)| field == "deleted" && !reason.is_empty()));
         assert_eq!(b.tasks(project.id.clone()).unwrap()[0].title, "Still needed");
+    }
+
+    #[test]
+    fn an_edit_after_a_delete_here_brings_the_item_back_and_each_field_keeps_its_newest() {
+        let (a, b) = (store(), store());
+        let project = a.create_project("Web".into()).unwrap();
+        let todo = lane(&a, &project, TaskStatus::Todo).id;
+        let task = a.create_task(todo, "Fix it".into(), false).unwrap();
+        sync(&a, &b);
+
+        tick();
+        a.delete_task(task.id.clone()).unwrap();
+        tick();
+        // B edits the title and notes after A's delete.
+        b.update_task(TaskItem {
+            title: "Fix it for real".into(),
+            notes: "Still needed".into(),
+            ..crate::db::tests_task(&b, &task.id)
+        })
+        .unwrap();
+
+        let summary = sync(&b, &a);
+        assert_eq!((summary.refused, summary.applied), (0, 2), "{summary:?}");
+        sync(&a, &b);
+        for store in [&a, &b] {
+            let tasks = store.tasks(project.id.clone()).unwrap();
+            assert_eq!(tasks.len(), 1);
+            assert_eq!((tasks[0].title.as_str(), tasks[0].notes.as_str()), ("Fix it for real", "Still needed"));
+            assert_eq!(tasks[0].number, task.number);
+        }
+        assert!(history(&a, &task.id).iter().any(|(field, ..)| field == "created"));
+    }
+
+    #[test]
+    fn an_edit_older_than_the_delete_here_leaves_the_item_deleted() {
+        let (a, b) = (store(), store());
+        let project = a.create_project("Web".into()).unwrap();
+        let todo = lane(&a, &project, TaskStatus::Todo).id;
+        let task = a.create_task(todo, "Gone".into(), false).unwrap();
+        sync(&a, &b);
+
+        tick();
+        b.update_task(TaskItem { title: "Edited first".into(), ..crate::db::tests_task(&b, &task.id) }).unwrap();
+        tick();
+        a.delete_task(task.id.clone()).unwrap();
+
+        let summary = sync(&b, &a);
+        assert_eq!(summary.applied, 0, "{summary:?}");
+        assert!(a.tasks(project.id.clone()).unwrap().is_empty());
+        assert!(a.archived_tasks(project.id.clone()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_delete_after_an_edit_wins_on_both_devices() {
+        let (a, b) = (store(), store());
+        let project = a.create_project("Web".into()).unwrap();
+        let todo = lane(&a, &project, TaskStatus::Todo).id;
+        let task = a.create_task(todo, "Doomed".into(), false).unwrap();
+        sync(&a, &b);
+
+        tick();
+        a.update_task(TaskItem { title: "Edited".into(), ..crate::db::tests_task(&a, &task.id) }).unwrap();
+        tick();
+        b.delete_task(task.id.clone()).unwrap();
+
+        sync(&b, &a);
+        sync(&a, &b);
+        // B dropped it; A keeps it only as archived, out of the board, like any delete from elsewhere.
+        assert!(a.tasks(project.id.clone()).unwrap().is_empty());
+        assert_eq!(a.archived_tasks(project.id.clone()).unwrap().len(), 1);
+        assert!(b.tasks(project.id.clone()).unwrap().is_empty());
+        assert!(b.archived_tasks(project.id.clone()).unwrap().is_empty());
     }
 
     #[test]
