@@ -8,6 +8,7 @@ the `openboard` CLI and the `connectors/server` connector) and one scripted agen
 Environment (all optional):
   OPENBOARD_BIN       the `openboard` CLI            (default: core/target/debug/openboard)
   OPENBOARD_SERVER_BIN the server binary             (default: target/debug/openboard-server, searched)
+  CONNECTOR_DIR      the connector folder to install (default: connectors/server)
   KEEP=1              keep the temp folder
   CASES=1,3           run only these cases
 """
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-CONNECTOR = os.path.join(ROOT, "connectors", "server")
+CONNECTOR = os.environ.get("CONNECTOR_DIR") or os.path.join(ROOT, "connectors", "server")
 OB = os.environ.get("OPENBOARD_BIN") or os.path.join(ROOT, "core", "target", "debug", "openboard")
 RESULTS = []
 
@@ -193,8 +194,11 @@ class Env:
         for _ in range(100):
             if self.proc.poll() is not None:
                 raise RuntimeError("server exited: " + open(self.log_path).read()[-800:])
-            if http(self.url + "/v1/health")[0] == 200:
-                return
+            try:
+                if http(self.url + "/v1/health")[0] == 200:
+                    return
+            except (urllib.error.URLError, ConnectionError):
+                pass
             time.sleep(0.1)
         raise RuntimeError("server did not become healthy")
 
@@ -361,8 +365,9 @@ def case5b_core_tests(c):
     env = dict(os.environ)
     env["PATH"] = "/opt/homebrew/opt/rustup/bin:" + env["PATH"]
     done = subprocess.run(["cargo", "test", "--quiet"], cwd=os.path.join(ROOT, "core"), env=env, capture_output=True, text=True)
-    tail = [line for line in done.stdout.splitlines() if "test result" in line][-3:]
-    c.true("core `cargo test` passes", done.returncode == 0, "rc={} {}".format(done.returncode, " | ".join(tail) or done.stderr[-300:]))
+    results = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed", done.stdout)
+    passed, failed = sum(int(r[1]) for r in results), sum(int(r[2]) for r in results)
+    c.true("core `cargo test` passes", done.returncode == 0 and passed > 0, "rc={} passed={} failed={}".format(done.returncode, passed, failed) + ("" if passed else " " + done.stderr[-300:]))
 
 
 def case6_auth(env):
