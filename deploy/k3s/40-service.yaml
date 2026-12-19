@@ -1,0 +1,11 @@
+# Private only: ClusterIP. No Ingress, NodePort or LoadBalancer.
+apiVersion: v1
+kind: Service
+metadata:
+  name: openboard-server
+  namespace: openboard
+spec:
+  type: ClusterIP
+  selector: { app: openboard-server }
+  ports:
+    - { name: http, port: 8787, targetPort: http }

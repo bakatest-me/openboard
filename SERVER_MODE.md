@@ -50,3 +50,9 @@ Web client, sync of claim status, multi-user.
 - Fixed (dce2a18): a change newer than a local delete brings the item back from History; a newer remote delete archives the item on other devices (upstream behaviour, kept: recoverable). Upstream-PR candidate.
 - Not yet run: Docker build/run, a real VPS/Tailscale/Caddy deploy, the in-app connector scheduler, Windows launcher, concurrent agents.
 - Other limits: fresh server has no projects until a device syncs (no MCP create_project); claims don't sync; claim `agent` name is client-supplied.
+
+## Backup and restore (k3s deployment)
+`deploy/k3s/` ships an hourly CronJob that writes a verified online copy of `OpenBoard.sqlite` to MinIO bucket
+`openboard-backups` (24 newest kept), and a server init container that restores the newest copy onto an empty volume.
+`tokens.json` is not part of the backup: re-issue tokens after a restore onto a new volume. Details, manual run,
+manual restore and key rotation: [`deploy/k3s/README.md`](deploy/k3s/README.md#backup-and-restore).

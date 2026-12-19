@@ -1,0 +1,88 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openboard-server
+  namespace: openboard
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate        # SQLite + RWO volume: never two pods at once
+  selector:
+    matchLabels: { app: openboard-server }
+  template:
+    metadata:
+      labels: { app: openboard-server }
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      initContainers:
+        - name: mc
+          image: quay.io/minio/minio:RELEASE.2025-02-07T23-21-09Z
+          command: ["/bin/sh", "-c", 'cp "$(command -v mc)" /tools/mc && chmod +x /tools/mc']
+          securityContext: { runAsUser: 0 }
+          volumeMounts:
+            - { name: tools, mountPath: /tools }
+        # Empty volume => restore the newest backup from MinIO. Bucket empty => start fresh.
+        - name: restore
+          image: alpine:3.20
+          securityContext: { runAsUser: 0 }
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu -o pipefail
+              if [ -e /data/OpenBoard.sqlite ]; then echo "database present, nothing to restore"; exit 0; fi
+              apk add --no-cache sqlite >/dev/null
+              MC=/tools/mc
+              $MC alias set minio http://minio.minio-dev.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+              LATEST=$($MC ls minio/openboard-backups/ 2>/dev/null | awk '{print $NF}' | grep '^openboard-' | sort | tail -n 1 || true)
+              if [ -z "$LATEST" ]; then echo "no backup in openboard-backups, starting fresh"; exit 0; fi
+              echo "restoring $LATEST"
+              $MC cp "minio/openboard-backups/$LATEST" /tmp/restore.db.gz
+              gunzip -c /tmp/restore.db.gz > /tmp/restore.db
+              CHECK=$(sqlite3 /tmp/restore.db "PRAGMA integrity_check")
+              if [ "$CHECK" != "ok" ]; then echo "ERROR: integrity_check: $CHECK"; exit 1; fi
+              mv /tmp/restore.db /data/OpenBoard.sqlite
+              chown 10001:10001 /data/OpenBoard.sqlite
+              echo "restored $LATEST, integrity_check ok"
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom: { secretKeyRef: { name: minio, key: MINIO_ROOT_USER } }
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: minio, key: MINIO_ROOT_PASSWORD } }
+          volumeMounts:
+            - { name: tools, mountPath: /tools }
+            - { name: data, mountPath: /data }
+      containers:
+        - name: server
+          # Option B: stock Debian image running the binary built into the build PVC.
+          # Option A: replace image with the Harbor image and drop the command + build volume.
+          image: debian:bookworm-slim
+          command: ["/build/bin/openboard-server", "serve"]
+          env:
+            - { name: OPENBOARD_DATA, value: /data }
+            - { name: OPENBOARD_BIND, value: "0.0.0.0:8787" }
+          ports:
+            - { name: http, containerPort: 8787 }
+          readinessProbe:
+            httpGet: { path: /v1/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /v1/health, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: build, mountPath: /build, readOnly: true }
+      volumes:
+        - { name: tools, emptyDir: {} }
+        - name: data
+          persistentVolumeClaim: { claimName: openboard-data }
+        - name: build
+          persistentVolumeClaim: { claimName: openboard-build }

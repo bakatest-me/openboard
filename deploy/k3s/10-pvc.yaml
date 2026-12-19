@@ -1,0 +1,25 @@
+# Board data: OpenBoard.sqlite and tokens.json. Back this one up.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openboard-data
+  namespace: openboard
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Build cache and the compiled binary (Option B only). Safe to delete; rebuild with 20-build-job.yaml.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openboard-build
+  namespace: openboard
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 5Gi

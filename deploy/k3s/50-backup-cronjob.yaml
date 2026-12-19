@@ -1,0 +1,86 @@
+# Hourly online backup of the board to MinIO, same policy as the `postgres-backup` CronJob in `database`.
+# Needs Secret `minio` (keys MINIO_ROOT_USER, MINIO_ROOT_PASSWORD) in this namespace. Never commit it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openboard-backup
+  namespace: openboard
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - { key: kubernetes.io/hostname, operator: In, values: [maboo] }
+          initContainers:
+            - name: mc
+              image: quay.io/minio/minio:RELEASE.2025-02-07T23-21-09Z
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c", 'cp "$(command -v mc)" /tools/mc && chmod +x /tools/mc']
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+          containers:
+            - name: backup
+              image: alpine:3.20
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu -o pipefail
+                  apk add --no-cache sqlite >/dev/null
+                  MC=/tools/mc
+                  TIMESTAMP=$(date +%Y-%m-%d-%H-%M)
+                  BACKUP_FILE="openboard-${TIMESTAMP}.db.gz"
+
+                  # Consistent online copy (the DB is in WAL mode: never copy the file raw)
+                  rm -f /work/openboard.db
+                  sqlite3 /data/OpenBoard.sqlite ".backup /work/openboard.db"
+
+                  CHECK=$(sqlite3 /work/openboard.db "PRAGMA integrity_check")
+                  if [ "$CHECK" != "ok" ]; then echo "ERROR: integrity_check: $CHECK"; exit 1; fi
+                  for t in project task lane entity_change; do
+                    n=$(sqlite3 /work/openboard.db "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='$t'")
+                    if [ "$n" != "1" ]; then echo "ERROR: table $t missing"; exit 1; fi
+                  done
+
+                  gzip -c /work/openboard.db > /work/${BACKUP_FILE}
+                  SIZE=$(stat -c%s /work/${BACKUP_FILE})
+                  if [ "$SIZE" -lt 4096 ]; then echo "ERROR: backup only ${SIZE} bytes"; exit 1; fi
+
+                  $MC alias set minio http://minio.minio-dev.svc.cluster.local:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"
+                  $MC mb --ignore-existing minio/openboard-backups
+                  $MC cp /work/${BACKUP_FILE} minio/openboard-backups/${BACKUP_FILE}
+
+                  # Keep the 24 newest backups (one day of hourly backups)
+                  $MC ls minio/openboard-backups/ | awk '{print $NF}' | grep '^openboard-' | sort -r | tail -n +25 | while read f; do
+                    $MC rm minio/openboard-backups/$f
+                  done
+
+                  echo "Backup completed: ${BACKUP_FILE} (${SIZE} bytes)"
+              env:
+                - name: MINIO_ROOT_USER
+                  valueFrom: { secretKeyRef: { name: minio, key: MINIO_ROOT_USER } }
+                - name: MINIO_ROOT_PASSWORD
+                  valueFrom: { secretKeyRef: { name: minio, key: MINIO_ROOT_PASSWORD } }
+              resources:
+                requests: { cpu: 100m, memory: 128Mi }
+                limits: { cpu: 500m, memory: 512Mi }
+              volumeMounts:
+                - { name: tools, mountPath: /tools }
+                - { name: work, mountPath: /work }
+                - { name: data, mountPath: /data, readOnly: true }
+          volumes:
+            - { name: tools, emptyDir: {} }
+            - { name: work, emptyDir: {} }
+            - name: data
+              persistentVolumeClaim: { claimName: openboard-data }

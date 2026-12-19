@@ -1,0 +1,36 @@
+# Option A (NOT applied). Builds server/Dockerfile from GitHub and pushes to Harbor.
+# Needs Secret `harbor-push` (type kubernetes.io/dockerconfigjson) in namespace openboard,
+# made from a Harbor robot account with push rights on project `openboard`:
+#   kubectl -n openboard create secret docker-registry harbor-push \
+#     --docker-server=harbor-registry.harbor.svc:5000 --docker-username='robot$openboard+ci' --docker-password=<secret>
+# The destination host must match what the nodes' containerd can pull (check registries.yaml
+# for harbor.local vs the in-cluster name; plain-HTTP registries need --insecure).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openboard-kaniko
+  namespace: openboard
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector: { kubernetes.io/arch: amd64 }
+      containers:
+        - name: kaniko
+          image: gcr.io/kaniko-project/executor:v1.23.2
+          args:
+            - --context=git://github.com/bakatest-me/openboard.git#refs/heads/server-mode
+            - --dockerfile=server/Dockerfile
+            - --destination=harbor-registry.harbor.svc:5000/openboard/openboard-server:server-mode
+            - --insecure
+          volumeMounts:
+            - { name: docker, mountPath: /kaniko/.docker }
+      volumes:
+        - name: docker
+          secret:
+            secretName: harbor-push
+            items: [{ key: .dockerconfigjson, path: config.json }]
+---
+# After the push succeeds, switch the Deployment (kubectl apply -f this, or patch):
+# image: harbor.local/openboard/openboard-server:server-mode   (command and build volume removed)

@@ -1,0 +1,71 @@
+# OpenBoard server on k3s (private, namespace `openboard`)
+
+ClusterIP only: no Ingress, NodePort, LoadBalancer or TLS. Pinned to the amd64 node (`maboo`).
+SQLite lives on a 1Gi Longhorn PVC at `/data` (Recreate, 1 replica).
+
+| File | What |
+|---|---|
+| `00-namespace.yaml` | namespace |
+| `10-pvc.yaml` | `openboard-data` (1Gi, the board) and `openboard-build` (5Gi, build cache + binary) |
+| `20-build-job.yaml` | Option B: builds the binary from GitHub into the build PVC, no registry |
+| `30-deployment.yaml` | server, runs the binary from the build PVC |
+| `40-service.yaml` | ClusterIP `openboard-server:8787` |
+| `option-a-harbor/` | Option A: Kaniko build and push to Harbor. Not applied |
+
+Use `export KUBECONFIG=~/.k3s-relay/kubeconfig` (relay on 127.0.0.1:16443).
+
+## Apply
+```sh
+kubectl apply -f 00-namespace.yaml -f 10-pvc.yaml -f 20-build-job.yaml
+kubectl -n openboard logs -f job/openboard-build          # first build takes several minutes
+kubectl apply -f 30-deployment.yaml -f 40-service.yaml
+```
+
+## Tokens (never in git)
+```sh
+umask 077; d=$(mktemp -d)
+for n in agent:agent device-a:device device-b:device; do
+  kubectl -n openboard exec deploy/openboard-server -- /build/bin/openboard-server token add "${n%%:*}" --kind "${n##*:}" > "$d/${n%%:*}"
+done
+kubectl -n openboard create secret generic openboard-tokens --from-file=agent="$d/agent" --from-file=device-a="$d/device-a" --from-file=device-b="$d/device-b"
+rm -rf "$d"
+# read one:  kubectl -n openboard get secret openboard-tokens -o jsonpath='{.data.agent}' | base64 -d
+```
+The server keeps only SHA-256 hashes in `/data/tokens.json`. Revoke: `... exec deploy/openboard-server -- /build/bin/openboard-server token revoke device-a`.
+
+## Reach it from a Mac
+```sh
+kubectl -n openboard port-forward svc/openboard-server 8787:8787 &
+curl http://127.0.0.1:8787/v1/health
+```
+
+## Update / rollback
+- Update: `kubectl -n openboard delete job openboard-build && kubectl apply -f 20-build-job.yaml`, wait for it, then
+  `kubectl -n openboard rollout restart deploy/openboard-server`. The build writes the new binary in place, so
+  schema migrations run on the next start; take a Longhorn snapshot of `openboard-data` first.
+- Rollback: set `REF` in the build Job to the previous commit-id's branch/tag, rebuild and restart. For fast
+  rollbacks move to Option A (immutable image tags) and use `kubectl rollout undo`.
+- Remove everything: `kubectl delete ns openboard` (deletes the board data too).
+
+## Switching to Option A (Harbor)
+Jame needs to create, in Harbor, a **project `openboard`** and a **robot account with push (and pull) on that
+project**. Put its name and secret into the `harbor-push` docker-registry Secret shown in
+`option-a-harbor/kaniko-job.yaml`. Also confirm the nodes' containerd trusts/can reach the registry host.
+
+## Backup and restore
+- **What:** CronJob `openboard-backup` (`50-backup-cronjob.yaml`), every hour at :00, same model as `postgres-backup`
+  in `database`. It takes a consistent online copy with `sqlite3 ".backup"` (the DB is WAL; never copy the file raw),
+  checks `PRAGMA integrity_check = ok` and that `project`, `task`, `lane`, `entity_change` exist, gzips it (fails under
+  4096 bytes) and uploads `openboard-YYYY-MM-DD-HH-MM.db.gz` to bucket `openboard-backups` on MinIO
+  (`minio.minio-dev.svc:9000`). **Retention:** the 24 newest objects.
+- **Not backed up:** `/data/tokens.json`. After restoring onto a new volume, re-issue tokens (`token add`) and update `openboard-tokens`.
+- **Credential:** Secret `minio` in `openboard` holds a copy of the MinIO root user/password (same as `database`).
+  Never commit it. Create: `kubectl -n openboard create secret generic minio --from-literal=MINIO_ROOT_USER=... --from-literal=MINIO_ROOT_PASSWORD=...`
+  (or `--from-file`). **Rotate:** after changing MinIO's root credential, recreate this Secret; the next run picks it up.
+- **Run now:** `kubectl -n openboard create job --from=cronjob/openboard-backup backup-manual-1` then `kubectl -n openboard logs job/backup-manual-1`.
+- **List:** run `mc ls --recursive` against `openboard-backups` from any pod with the MinIO image and the `minio` Secret.
+- **Automatic restore:** the server Deployment's `restore` init container does nothing if `/data/OpenBoard.sqlite` exists.
+  On an empty volume it downloads the newest `openboard-*.db.gz`, checks integrity and moves it into place; with an empty bucket it starts fresh.
+- **Manual restore:** `kubectl -n openboard scale deploy/openboard-server --replicas=0`, delete the PVC `openboard-data` and re-apply `10-pvc.yaml`
+  (or remove only `OpenBoard.sqlite*` from the volume), then `kubectl -n openboard scale deploy/openboard-server --replicas=1`.
+  To restore an older backup, delete the newer `openboard-*` objects from the bucket first.

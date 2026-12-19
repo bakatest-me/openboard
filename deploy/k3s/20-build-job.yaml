@@ -1,0 +1,42 @@
+# Option B: no registry. Clones the branch and builds the binary into the build PVC.
+# Re-run: kubectl -n openboard delete job openboard-build; kubectl apply -f 20-build-job.yaml
+# Pin a revision by changing REF (branch, tag or commit-ish reachable from a branch/tag).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openboard-build
+  namespace: openboard
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 604800
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      containers:
+        - name: build
+          image: rust:1-slim-bookworm
+          env:
+            - { name: REPO, value: "https://github.com/bakatest-me/openboard.git" }
+            - { name: REF, value: "server-mode" }
+            - { name: CARGO_HOME, value: /build/cargo }
+            - { name: CARGO_TARGET_DIR, value: /build/target }
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+              rm -rf /build/src && git clone --depth 1 --branch "$REF" "$REPO" /build/src
+              git -C /build/src rev-parse HEAD | tee /build/bin-rev.txt
+              cd /build/src/server && cargo build --release --locked
+              mkdir -p /build/bin && cp /build/target/release/openboard-server /build/bin/openboard-server
+              chmod 755 /build/bin/openboard-server
+              ls -l /build/bin
+          volumeMounts:
+            - { name: build, mountPath: /build }
+          resources:
+            requests: { cpu: "500m", memory: 1Gi }
+            limits: { memory: 4Gi }
+      volumes:
+        - name: build
+          persistentVolumeClaim: { claimName: openboard-build }
