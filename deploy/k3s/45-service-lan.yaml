@@ -1,0 +1,12 @@
+# LAN access: k3s ServiceLB exposes 8787 on every node IP (10.0.0.38/.39/.41). Home LAN only:
+# no Ingress, no public route, no router port-forward. Token auth is the only protection.
+apiVersion: v1
+kind: Service
+metadata:
+  name: openboard-server-lan
+  namespace: openboard
+spec:
+  type: LoadBalancer
+  selector: { app: openboard-server }
+  ports:
+    - { name: http, port: 8787, targetPort: http, protocol: TCP }

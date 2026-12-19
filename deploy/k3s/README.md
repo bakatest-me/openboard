@@ -71,3 +71,20 @@ project**. Put its name and secret into the `harbor-push` docker-registry Secret
   To restore an older backup, set `RESTORE_OBJECT` as above.
 
 `token list` works through exec because `/build/bin` is on the server container's PATH: `kubectl -n openboard exec deploy/openboard-server -c server -- openboard-server token list`.
+
+## LAN access
+`45-service-lan.yaml` adds Service `openboard-server-lan` (k3s ServiceLB `LoadBalancer`, port 8787) next to the ClusterIP one,
+so the server answers on every node IP: **`http://10.0.0.38:8787`** (also `.39`, `.41`). Check from a LAN machine:
+`/usr/bin/curl http://10.0.0.38:8787/v1/health` returns `{"ok":true}`; `/v1/sync/pull` without a token returns 401.
+
+**Exposure:** this opens the server to the whole home LAN with bearer-token auth only, plain HTTP, pending Shield's review.
+There is no Ingress, public route or router port-forward; keep it that way.
+
+Issue a token for a new device (example `macbook-air`) and store it in the Secret:
+```sh
+T=$(kubectl -n openboard exec deploy/openboard-server -c server -- openboard-server token add macbook-air --kind device 2>/dev/null | tr -d '\n')
+kubectl -n openboard patch secret openboard-tokens --type merge -p "{\"data\":{\"macbook-air\":\"$(printf %s "$T" | base64)\"}}"; unset T
+```
+The token is hashed into `/data/tokens.json` on the PVC, which the hourly backup includes. Read one:
+`kubectl -n openboard get secret openboard-tokens -o jsonpath='{.data.macbook-air}' | base64 -d`.
+Revoke: `... openboard-server token revoke macbook-air` and remove the key from the Secret. The first token issued this way is `mac-studio-app`.
