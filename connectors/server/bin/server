@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""OpenBoard Server: an OpenBoard connector that syncs this device's board with an openboard-server
+(the always-on copy that AI agents use). No packages: only Python 3.9 or newer.
+
+Called as `server run` or `server check`, with its settings as JSON on stdin (see CONNECTORS.md in
+the OpenBoard repository). Each run:
+
+  1. the first time (or when the server address changes): sends this board as a base, so what
+     existed before the change feed is on the server too;
+  2. pushes the change lines made on this device since its saved place in the feed;
+  3. pulls what other devices and agents changed on the server since its saved place there, and
+     applies it.
+
+The server keeps the lines as they came (device, clock, actor), so devices that never meet still
+converge: per field the newest clock wins, losers stay in History.
+"""
+import json
+import os
+import platform
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ME = os.environ.get("OPENBOARD_CONNECTOR", "server")
+OPENBOARD = os.environ.get("OPENBOARD", "openboard")
+BATCH = 500
+
+
+class Stop(Exception):
+    """A failure to report: its message, and the setting to fix, if one is at fault."""
+
+    def __init__(self, message, setting=None):
+        super().__init__(message)
+        self.setting = setting
+
+
+def say(**message):
+    print(json.dumps(message), flush=True)
+
+
+def log(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+# --- The board, through the `openboard` command ----------------------------------------------
+
+
+def openboard(*args, stdin=None):
+    done = subprocess.run([OPENBOARD, *args], input=stdin, text=True, capture_output=True)
+    if done.returncode != 0:
+        raise Stop("openboard {} failed: {}".format(args[0], done.stderr.strip()))
+    return done.stdout
+
+
+def load_state():
+    return json.loads(openboard("connector-state", ME))
+
+
+def save_state(position=None, clear=False, **values):
+    args = ["connector-state", ME]
+    if clear:
+        args.append("--clear")
+    if position is not None:
+        args += ["--position", str(position)]
+    for key, value in values.items():
+        args += ["--set", "{}={}".format(key, json.dumps(value))]
+    openboard(*args)
+
+
+def this_device():
+    """`openboard apply` with no lines changes nothing and says which device this store is."""
+    return json.loads(openboard("apply", stdin=""))["device"]
+
+
+def base_lines(device):
+    """This board as `create` lines with the oldest possible clock: it carries what was here before
+    the change feed existed, and any real edit wins over it."""
+    export = json.loads(openboard("export"))
+    task_project = {task["id"]: task["project_id"] for task in export.get("tasks", [])}
+    lines = []
+
+    def line(entity, row, project_id, op="create", field="", new=None, counter=0):
+        lines.append({
+            "id": "{}:base-{}".format(device, len(lines) + 1),
+            "clock": "{:013d}-{:04x}-{}".format(1, counter, device),
+            "at": export.get("exported_at", 0), "device": device, "actor": ME, "origin": "",
+            "entity": entity, "entity_id": row["id"], "project_id": project_id,
+            "op": op, "field": field, "old": None, "new": row if new is None else new,
+        })
+
+    for entity, section in (("project", "projects"), ("lane", "lanes"), ("label", "labels"),
+                            ("cycle", "cycles"), ("module", "modules"), ("task", "tasks"),
+                            ("pin", "pins"), ("link", "links"), ("outside", "outside_links")):
+        for row in export.get(section, []):
+            row = dict(row)
+            labels = row.pop("label_ids", None) if entity == "task" else None
+            for local in ("agent", "agent_session"):
+                row.pop(local, None)
+            project_id = row["id"] if entity == "project" else row.get("project_id") or task_project.get(
+                row.get("source_item") or row.get("task_id"), "")
+            line(entity, row, project_id)
+            if labels:
+                line("task", row, project_id, op="set", field="label_ids", new=sorted(labels), counter=1)
+    return lines
+
+
+# --- The server ----------------------------------------------------------------------------
+
+
+class Server:
+    def __init__(self, settings):
+        url = (settings.get("url") or "").strip().rstrip("/")
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise Stop("The address should look like http://my-server:8787.", "url")
+        self.url = url
+        self.token = (settings.get("token") or "").strip()
+        if not self.token:
+            raise Stop("Add the device token made on the server.", "token")
+        self.name = (settings.get("device_name") or "").strip() or platform.node() or "device"
+
+    def request(self, method, path, body=None, auth=True):
+        headers = {"X-Device-Name": self.name.encode("ascii", "replace").decode()}
+        if auth:
+            headers["Authorization"] = "Bearer " + self.token
+        if body is not None:
+            headers["Content-Type"] = "application/x-ndjson"
+        request = urllib.request.Request(self.url + path, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                return answer.read().decode("utf-8")
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")
+            try:
+                detail = json.loads(detail)["error"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            if error.code == 401:
+                raise Stop("The server doesn't accept this token ({}).".format(detail), "token")
+            if error.code == 403:
+                raise Stop("This token can't sync: make a device token ({}).".format(detail), "token")
+            if error.code == 404:
+                raise Stop("{} has no OpenBoard server (404).".format(self.url), "url")
+            raise Stop("The server answered {}: {}".format(error.code, detail))
+        except urllib.error.URLError as error:
+            raise Stop("Can't reach {}: {}".format(self.url, error.reason), "url")
+        except OSError as error:  # timeouts and resets
+            raise Stop("Can't reach {}: {}".format(self.url, error), "url")
+
+    def push(self, lines):
+        """Sends lines in batches; the summary of the last."""
+        total = {"applied": 0, "refused": 0}
+        for start in range(0, len(lines), BATCH):
+            body = "".join(json.dumps(line) + "\n" for line in lines[start:start + BATCH]).encode()
+            summary = json.loads(self.request("POST", "/v1/sync/push", body))
+            total["applied"] += summary.get("applied", 0)
+            total["refused"] += summary.get("refused", 0)
+            for refusal in summary.get("refusals", []):
+                log("server refused {}: {}".format(refusal.get("id"), refusal.get("reason")))
+        return total
+
+    def pull(self, since, device):
+        query = urllib.parse.urlencode({"since": since, "device": device, "limit": BATCH})
+        text = self.request("GET", "/v1/sync/pull?" + query)
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def run(settings):
+    server = Server(settings)
+    device = this_device()
+    state = load_state()
+    values = state["values"]
+    # A different server starts over there: its base goes again and everything is pulled.
+    if values.get("server") != server.url:
+        values = {}
+        save_state(position=0, server=server.url, base_sent=False, pulled=0)
+
+    sent = 0
+    if not values.get("base_sent"):
+        server.push(base_lines(device))
+        save_state(base_sent=True)
+
+    # Push: what was made here since the saved place. Lines that came from the server are in its
+    # feed already, so only this device's own go up.
+    lines = [json.loads(line) for line in openboard("changes", "--connector", ME).splitlines() if line.strip()]
+    mine = [line for line in lines if line["device"] == device and not line.get("origin")]
+    if mine:
+        server.push(mine)
+        sent = len(mine)
+    if lines:
+        save_state(position=max(line["seq"] for line in lines))
+
+    # Pull: what others did, oldest clock first within a batch, then move the place.
+    since = int(load_state()["values"].get("pulled", 0))
+    received = refused = 0
+    while True:
+        batch = server.pull(since, device)
+        if not batch:
+            break
+        batch.sort(key=lambda line: line["clock"])
+        answer = json.loads(openboard("apply", stdin="".join(json.dumps(line) + "\n" for line in batch)))
+        received += answer.get("applied", 0)
+        refused += answer.get("refused", 0)
+        for refusal in answer.get("refusals", []):
+            log("refused {}: {}".format(refusal.get("id"), refusal.get("reason")))
+        since = max(line["seq"] for line in batch)
+        save_state(pulled=since)
+        if len(batch) < BATCH:
+            break
+
+    # What apply just wrote is in this device's feed as `origin` lines: step over them.
+    after = [json.loads(line) for line in openboard("changes", "--connector", ME).splitlines() if line.strip()]
+    if after:
+        save_state(position=max(line["seq"] for line in after))
+
+    log("sent {}, received {}, refused {}".format(sent, received, refused))
+    parts = []
+    if sent:
+        parts.append("sent {}".format(sent))
+    if received:
+        parts.append("received {}".format(received))
+    if refused:
+        parts.append("{} refused (see the log)".format(refused))
+    status = ", ".join(parts) or "up to date"
+    say(status=status[0].upper() + status[1:])
+
+
+def check(settings):
+    server = Server(settings)
+    server.request("GET", "/v1/health", auth=False)
+    server.request("GET", "/v1/sync/pull?since=0&limit=1")  # proves the token, and that it's a device token
+    say(ok=True, message="Connected to {}.".format(server.url))
+
+
+def main():
+    call = sys.argv[1] if len(sys.argv) > 1 else ""
+    given = json.load(sys.stdin)
+    try:
+        if call == "run":
+            run(given["settings"])
+        elif call == "check":
+            check(given["settings"])
+        else:
+            log("server doesn't know '{}'".format(call))
+            return 2
+    except Stop as stop:
+        if call == "check":
+            say(ok=False, message=str(stop))
+        if stop.setting:
+            say(error=str(stop), setting=stop.setting)
+        else:
+            say(error=str(stop))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

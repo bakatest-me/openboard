@@ -1,0 +1,22 @@
+{
+  "id": "server",
+  "name": "OpenBoard Server",
+  "version": "0.1.0",
+  "author": "OpenBoard",
+  "homepage": "https://github.com/igorsyrbu/openboard/blob/main/connectors/server/README.md",
+  "run": { "macos": "bin/server", "linux": "bin/server", "windows": "bin/server.cmd" },
+  "mode": "schedule",
+  "every": "1m",
+  "permissions": ["read", "apply", "network"],
+  "check": true,
+  "settings": [
+    { "key": "url", "label": "Server address", "type": "url", "required": true,
+      "placeholder": "http://my-server:8787",
+      "help": "Where openboard-server runs: its Tailscale name or its public https address." },
+    { "key": "token", "label": "Device token", "type": "secret", "required": true,
+      "help": "Made on the server with: openboard-server token add <name> --kind device" },
+    { "key": "device_name", "label": "This device's name", "type": "text",
+      "placeholder": "MacBook Air", "help": "Shown in the server's log. The computer's name if left empty." }
+  ],
+  "contract": 1
+}
