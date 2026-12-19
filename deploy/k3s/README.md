@@ -88,3 +88,32 @@ kubectl -n openboard patch secret openboard-tokens --type merge -p "{\"data\":{\
 The token is hashed into `/data/tokens.json` on the PVC, which the hourly backup includes. Read one:
 `kubectl -n openboard get secret openboard-tokens -o jsonpath='{.data.macbook-air}' | base64 -d`.
 Revoke: `... openboard-server token revoke macbook-air` and remove the key from the Secret. The first token issued this way is `mac-studio-app`.
+
+## Use it from the Mac app (MacBook Air or any Mac on the home LAN)
+Tested on the Mac Studio on 2026-12-19: the app's first sync pulled 83 changes from the server.
+
+1. **Install the app.**
+   - *Build it there:* install Xcode Command Line Tools (`xcode-select --install`) and Rust (`brew install rustup && rustup-init -y`),
+     then `git clone -b server-mode https://github.com/bakatest-me/openboard && openboard/mac/build.sh`. It installs `~/Applications/OpenBoard.app`.
+   - *Or copy it:* on the Mac Studio run `mac/build.sh --dmg` and copy `dist/OpenBoard-*.dmg` over (Apple silicon only).
+     The app is ad-hoc signed, so open it the first time with right-click → Open.
+2. **Python 3.9 or newer** must be on the Mac (the Command Line Tools include `/usr/bin/python3`). The sync connector is a
+   Python script with no packages.
+3. **Make a token** for that Mac, with any machine that has cluster access (see "LAN access" above): `token add macbook-air --kind device`,
+   stored in Secret `openboard-tokens`. To read it: `kubectl -n openboard get secret openboard-tokens -o jsonpath='{.data.macbook-air}' | base64 -d`.
+   One token per device, so a lost Mac can be revoked alone.
+4. **Add the connector:** OpenBoard → Settings → Connectors → **Add Connector…** → choose the `connectors/server` folder from the repo
+   checkout → Add. Then fill in:
+   - Server address: `http://10.0.0.38:8787`
+   - Device token: paste the token from step 3 (stored in the Keychain, never in the board file)
+   - This device's name: for example `MacBook Air`
+   Turn it on, then click **Validate**.
+5. **macOS asks "Allow OpenBoard to find devices on local networks?" Click Allow.** Without it, every run fails with `No route to host`.
+   If you missed it: System Settings → Privacy & Security → Local Network → turn OpenBoard on.
+6. **First run:** it sends this Mac's board and pulls the server's. After that it syncs every minute while the app is open.
+
+Agents (Claude Code and others) use the same server over MCP with an **agent** token, not a device token:
+`claude mcp add --transport http openboard http://10.0.0.38:8787/v1/mcp --header "Authorization: Bearer <agent token>"`.
+
+Limits: this only works on the home LAN (plain HTTP, token auth, pending Shield's review). Away from home, the app keeps working
+locally and catches up when it's back on the LAN. Claims don't sync.
