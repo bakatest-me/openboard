@@ -88,8 +88,9 @@ async fn tokens_are_limited_by_kind() {
     }
     assert_eq!(server.call("POST", "/v1/sync/push", Some(&agent), "").await.0, StatusCode::FORBIDDEN);
     assert_eq!(server.call("POST", "/v1/mcp", Some(&device), "{}").await.0, StatusCode::FORBIDDEN);
-    // The agent gets as far as the (stub) MCP handler.
-    assert_eq!(server.call("POST", "/v1/mcp", Some(&agent), "{}").await.0, StatusCode::NOT_IMPLEMENTED);
+    // The agent token gets past auth to the MCP handler (what it answers is the handler's business).
+    let status = server.call("POST", "/v1/mcp", Some(&agent), "{}").await.0;
+    assert!(status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN, "agent on /v1/mcp: {status}");
 }
 
 #[tokio::test]

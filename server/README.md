@@ -10,7 +10,7 @@ with no server set up works exactly as before. The plan is in [`SERVER_MODE.md`]
 | `POST /v1/sync/push` | device | JSONL change lines in, a summary out |
 | `GET /v1/sync/pull?since=SEQ&device=ID[&limit=N]` | device | the server's feed after SEQ, without that device's own lines, as JSONL |
 | `GET /v1/sync/base` | device | the whole board, export file format |
-| `POST /v1/mcp` | agent | MCP over HTTP (not built yet: answers 501) |
+| `POST /v1/mcp` | agent | MCP over HTTP for agents |
 
 Tokens come in two kinds: **device** (sync only) and **agent** (MCP only). The server stores only a
 SHA-256 hash of each in `$OPENBOARD_DATA/tokens.json`; the token is shown once when you make it.
