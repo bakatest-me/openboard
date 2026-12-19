@@ -8,6 +8,13 @@ the `openboard` CLI and the `connectors/server` connector) and one scripted agen
 Environment (all optional):
   OPENBOARD_BIN       the `openboard` CLI            (default: core/target/debug/openboard)
   OPENBOARD_SERVER_BIN the server binary             (default: target/debug/openboard-server, searched)
+  Remote mode (test an already running server, e.g. the k3s one through a port-forward; no local server,
+  no token creation, nothing revoked unless a throwaway token can be made):
+  --url URL or REMOTE_URL          the server's base URL
+  REMOTE_AGENT_TOKEN, REMOTE_DEVICE_A_TOKEN, REMOTE_DEVICE_B_TOKEN   tokens, read from the environment only
+  REMOTE_AGENT_NAME                the agent token's name, the expected actor in History (default "agent")
+  REMOTE_TOKEN_CMD                 optional, e.g. "kubectl -n openboard exec deploy/openboard-server -c server -- /build/bin/openboard-server": makes
+                                   throwaway tokens (`token add|revoke`, so end it with the server binary) for the auth case
   CONNECTOR_DIR      the connector folder to install (default: connectors/server)
   KEEP=1              keep the temp folder
   CASES=1,3           run only these cases
@@ -29,6 +36,15 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CONNECTOR = os.environ.get("CONNECTOR_DIR") or os.path.join(ROOT, "connectors", "server")
 OB = os.environ.get("OPENBOARD_BIN") or os.path.join(ROOT, "core", "target", "debug", "openboard")
 RESULTS = []
+
+
+def _remote_url():
+    if "--url" in sys.argv:
+        return sys.argv[sys.argv.index("--url") + 1]
+    return os.environ.get("REMOTE_URL")
+
+
+REMOTE_URL = _remote_url()
 
 
 def find_server_bin():
@@ -173,8 +189,16 @@ class Env:
         self.data = os.path.join(self.base, "server-data")
         os.makedirs(self.data)
         self.fresh_counter = 0
+        self.remote = REMOTE_URL is not None
+        self.run_id = "%03x" % (int(time.time() * 1000) & 0xFFF)
+        self.actor = os.environ.get("REMOTE_AGENT_NAME", "agent") if self.remote else "claude-agent"
+        self.throwaways = []
 
     def server_cli(self, *args):
+        if self.remote:
+            if not os.environ.get("REMOTE_TOKEN_CMD"):
+                raise RuntimeError("no REMOTE_TOKEN_CMD: cannot manage tokens in remote mode")
+            return run(os.environ["REMOTE_TOKEN_CMD"].split() + list(args))
         return run([find_server_bin(), *args], env=dict(os.environ, **{"OPENBOARD_DATA": self.data}))
 
     def token(self, name, kind):
@@ -185,6 +209,11 @@ class Env:
         return found[-1]
 
     def start_server(self):
+        if self.remote:
+            self.url = REMOTE_URL.rstrip("/")
+            if http(self.url + "/v1/health")[0] != 200:
+                raise RuntimeError("remote server not healthy at " + self.url)
+            return
         self.port = free_port()
         self.url = "http://127.0.0.1:{}".format(self.port)
         argv = [find_server_bin(), "serve"]
@@ -214,12 +243,16 @@ class Env:
 def fresh_world(env, suffix):
     """A new device A + device B + agent, on the shared server, with one project and item WEB-1 that
     both devices already have. Each case uses its own project key so cases don't share state."""
-    key = "C" + suffix
+    key = "E{}{}".format(env.run_id.upper(), suffix)
     env.fresh_counter += 1
     tag = "{}{}".format(suffix, env.fresh_counter)
-    dev_token_a, dev_token_b = env.token("dev-a-" + tag, "device"), env.token("dev-b-" + tag, "device")
-    agent_token = env.token("claude-agent", "agent") if not hasattr(env, "agent_token") else env.agent_token
-    env.agent_token = agent_token
+    if env.remote:
+        dev_token_a, dev_token_b = os.environ["REMOTE_DEVICE_A_TOKEN"], os.environ["REMOTE_DEVICE_B_TOKEN"]
+        agent_token = os.environ["REMOTE_AGENT_TOKEN"]
+    else:
+        dev_token_a, dev_token_b = env.token("dev-a-" + tag, "device"), env.token("dev-b-" + tag, "device")
+        agent_token = env.token("claude-agent", "agent") if not hasattr(env, "agent_token") else env.agent_token
+        env.agent_token = agent_token
     base = os.path.join(env.base, "case" + tag)
     os.makedirs(base)
     a, b = Device("A", base, env.url, dev_token_a), Device("B", base, env.url, dev_token_b)
@@ -230,7 +263,7 @@ def fresh_world(env, suffix):
     a.sync()
     b.sync()
     assert b.task(key + "-1")["title"] == "Seed item", "device B did not receive the seed"
-    return key, a, b, Agent(env.url, agent_token, "claude-agent")
+    return key, a, b, Agent(env.url, agent_token, env.actor)
 
 
 def tick():
@@ -252,7 +285,7 @@ def case1_demo(env):
     c.eq("A has the priority", item["priority"], "high")
     c.true("A has both notes edits", "from the server" in item["notes"] and "agent edit 2" in item["notes"], item["notes"])
     actors = {h["actor"] for h in a.history(tid)}
-    c.true("History on A names the agent as actor", "claude-agent" in actors, "actors={}".format(sorted(actors)))
+    c.true("History on A names the agent as actor", env.actor in actors, "actors={}".format(sorted(actors)))
     b.sync()
     c.eq("B also receives it later", b.task(tid)["title"], "Agent made this")
     c.facts.append("history on A: {}".format(summarize(a.history(tid))))
@@ -367,7 +400,8 @@ def case5_local_mode(env):
     c.eq("local add/edit works with all network denied", shown["title"], "Local item edited")
     c.eq("no connector installed", json.loads(local("connector", "list")), [])
     c.true("no connectors folder created", not os.path.exists(os.path.join(dev.dir, "connectors")))
-    c.true("server never saw this store", "LOC-1" not in open(env.log_path).read())
+    if not env.remote:
+        c.true("server never saw this store", "LOC-1" not in open(env.log_path).read())
     return c
 
 
@@ -382,8 +416,12 @@ def case5b_core_tests(c):
 
 def case6_auth(env):
     c = Check("Auth: missing, wrong, and wrong-kind tokens are rejected")
-    dev_token = env.token("auth-device", "device")
-    agent_token = env.token("auth-agent", "agent")
+    throwaway = not env.remote or bool(os.environ.get("REMOTE_TOKEN_CMD"))
+    if throwaway:
+        dev_token = env.token("auth-device-" + env.run_id, "device")
+        agent_token = env.token("auth-agent-" + env.run_id, "agent")
+    else:  # remote without a way to make throwaway tokens: use the shared ones, never revoke them
+        dev_token, agent_token = os.environ["REMOTE_DEVICE_A_TOKEN"], os.environ["REMOTE_AGENT_TOKEN"]
     mcp = env.url + "/v1/mcp"
     msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
     rows = [
@@ -408,8 +446,11 @@ def case6_auth(env):
     ok_mcp = http(mcp, "POST", agent_token, msg)[0]
     c.eq("control: agent token works on /v1/mcp", ok_mcp, 200)
     # revoked tokens
+    if not throwaway:
+        c.facts.append("skip revoke: shared tokens in use (set REMOTE_TOKEN_CMD to test revocation)")
+        return c
     try:
-        env.server_cli("token", "revoke", "auth-agent")
+        env.server_cli("token", "revoke", "auth-agent-" + env.run_id)
         c.eq("revoked agent token is rejected", http(mcp, "POST", agent_token, msg)[0], 401)
     except RuntimeError as error:
         c.facts.append("FAIL token revoke: {}".format(error))
