@@ -291,9 +291,10 @@ def case3_conflict(env):
         hist = [h for h in dev.history(item) if h["field"] == "title"]
         older = sorted(h["to"] for h in hist if h.get("outcome") == "older")
         c.facts.append("{} title history: {}".format(name, [(h["to"], h["actor"], h.get("outcome", "")) for h in hist]))
-        # Each device must keep the losing edits it learned about as `older`; B's own edit loses to the agent
-        # and A's edit loses to B and the agent. At least the edits that arrived and lost must be listed.
-        c.true("{} keeps a losing edit as older".format(name), older, "older={}".format(older))
+        # A losing edit is kept in History either as `older` (it arrived after a newer one) or as a
+        # superseded applied entry (it was applied, then beaten); none may be lost, and the winner is never `older`.
+        values = {h["to"] for h in hist}
+        c.true("{} History keeps all three titles".format(name), {"Title A", "Title B", "Title AGENT"} <= values, sorted(values))
         c.true("{} never lists the winner as older".format(name), "Title AGENT" not in older, "older={}".format(older))
     srv_hist = [h for h in agent.tool("get_history", id=item)["history"] if h["field"] == "title"]
     srv_older = sorted(h["to"] for h in srv_hist if h.get("outcome") == "older")
